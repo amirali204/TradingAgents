@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 
 def relative_price_to_price(
     relative_price: int | float,
@@ -31,11 +33,31 @@ def reconstruct_trendbar_ohlc(
 ) -> tuple[float, float, float, float]:
     """Reconstruct ``(open, high, low, close)`` from trendbar deltas."""
 
+    deltas = {
+        "delta_open": delta_open,
+        "delta_high": delta_high,
+        "delta_close": delta_close,
+    }
+    normalized_deltas: dict[str, float] = {}
+    for name, value in deltas.items():
+        try:
+            normalized = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid {name}: {value!r}") from exc
+        if not math.isfinite(normalized) or normalized < 0:
+            raise ValueError(f"{name} must be a non-negative finite delta")
+        normalized_deltas[name] = normalized
+
+    if normalized_deltas["delta_high"] < normalized_deltas["delta_open"]:
+        raise ValueError("delta_high must be greater than or equal to delta_open")
+    if normalized_deltas["delta_high"] < normalized_deltas["delta_close"]:
+        raise ValueError("delta_high must be greater than or equal to delta_close")
+
     relative_values = (
-        float(low) + float(delta_open),
-        float(low) + float(delta_high),
+        float(low) + normalized_deltas["delta_open"],
+        float(low) + normalized_deltas["delta_high"],
         float(low),
-        float(low) + float(delta_close),
+        float(low) + normalized_deltas["delta_close"],
     )
     return tuple(relative_price_to_price(value, digits, scale=scale) for value in relative_values)
 

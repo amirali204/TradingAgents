@@ -24,12 +24,24 @@ def test_timeframe_mapping_and_custom_mapping():
 @pytest.mark.unit
 def test_relative_price_and_trendbar_conversion():
     assert relative_price_to_price(12345678, digits=5) == 123.45678
-    assert reconstruct_trendbar_ohlc(12345000, 100, 250, -50, digits=5) == (
+    assert reconstruct_trendbar_ohlc(12345000, 100, 250, 50, digits=5) == (
         123.451,
         123.4525,
         123.45,
-        123.4495,
+        123.4505,
     )
+
+
+@pytest.mark.unit
+def test_negative_trendbar_delta_is_rejected():
+    with pytest.raises(ValueError, match="delta_close"):
+        reconstruct_trendbar_ohlc(12345000, 100, 250, -50, digits=5)
+
+
+@pytest.mark.unit
+def test_trendbar_high_must_cover_open_and_close_deltas():
+    with pytest.raises(ValueError, match="delta_high"):
+        reconstruct_trendbar_ohlc(12345000, 250, 100, 50, digits=5)
 
 
 class FakeSymbolTransport:
@@ -44,7 +56,12 @@ class FakeSymbolTransport:
         return {
             "symbol": [
                 {
-                    7: {"symbolId": 7, "digits": 2, "description": "Gold"},
+                    7: {
+                        "symbolId": 7,
+                        "digits": 2,
+                        "description": "Gold",
+                        "stepVolume": 1000,
+                    },
                     8: {"symbolId": 8, "digits": 5, "description": "Euro"},
                 }[symbol_id]
             ]
@@ -61,7 +78,16 @@ def test_symbol_lookup_and_metadata_isolation():
     assert gold.digits == 2
     assert euro.digits == 5
     assert gold.description != euro.description
+    assert gold.volume_step == 1000
     assert transport.full_calls == [7, 8]
+
+
+@pytest.mark.unit
+def test_missing_symbol_digits_is_rejected():
+    transport = FakeSymbolTransport()
+    transport.get_symbol = lambda symbol_id: {"symbol": [{"symbolId": symbol_id}]}
+    with pytest.raises(ValueError, match="digits"):
+        SymbolDirectory(transport).metadata_for("XAUUSD")
 
 
 class FakeHistoricalTransport:
@@ -77,7 +103,7 @@ class FakeHistoricalTransport:
                     "low": 12345000,
                     "deltaOpen": 1000,
                     "deltaHigh": 2000,
-                    "deltaClose": -1000,
+                    "deltaClose": 1000,
                     "volume": 12,
                 }
             ]
@@ -93,7 +119,7 @@ def test_mocked_historical_response_normalization():
     assert candles[0].open == 123.46
     assert candles[0].high == 123.47
     assert candles[0].low == 123.45
-    assert candles[0].close == 123.44
+    assert candles[0].close == 123.46
     assert candles[0].volume == 12
     assert transport.calls[0][0:2] == (7, "M1")
 

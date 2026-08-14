@@ -48,6 +48,7 @@ def _metadata(
     light: LightSymbol,
 ) -> InstrumentMetadata:
     if isinstance(payload, InstrumentMetadata):
+        _validate_digits(payload.digits)
         return payload
     wrapped = _value(payload, "symbol")
     if wrapped is not None:
@@ -65,9 +66,10 @@ def _metadata(
             )
     symbol_id = _value(payload, "symbol_id", "symbolId", "id", default=light.symbol_id)
     name = _value(payload, "name", "symbolName", default=light.name)
-    digits = _value(payload, "digits", default=5)
+    digits = _value(payload, "digits")
     if symbol_id is None or name is None:
         raise ValueError(f"Invalid full symbol payload: {payload!r}")
+    _validate_digits(digits)
     return InstrumentMetadata(
         symbol_id=int(symbol_id),
         name=str(name),
@@ -78,8 +80,15 @@ def _metadata(
         quote_asset=_value(payload, "quote_asset", "quoteAsset"),
         min_volume=_value(payload, "min_volume", "minVolume"),
         max_volume=_value(payload, "max_volume", "maxVolume"),
-        volume_step=_value(payload, "volume_step", "volumeStep"),
+        volume_step=_value(payload, "volume_step", "volumeStep", "stepVolume"),
     )
+
+
+def _validate_digits(digits: object) -> None:
+    if isinstance(digits, bool) or not isinstance(digits, int) or digits < 0:
+        raise ValueError(
+            f"Full symbol metadata requires a valid non-negative integer digits, got {digits!r}"
+        )
 
 
 class SymbolDirectory(SymbolMetadataProvider):
