@@ -1,0 +1,9 @@
+# Tested cTrader runtime constraints. Use with Python 3.12 only.
+Twisted==24.3.0
+twisted-iocpsupport==1.0.4; platform_system == "Windows"
+inputimeout==1.0.4
+protobuf==3.20.1
+pyOpenSSL==24.1.0
+cryptography==42.0.8
+service-identity==24.2.0
+requests==2.34.2
