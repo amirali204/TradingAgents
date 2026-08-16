@@ -58,6 +58,11 @@ def _message_types():
         "ProtoOASymbolByIdRes",
         "ProtoOAGetTrendbarsReq",
         "ProtoOAGetTrendbarsRes",
+        "ProtoOASubscribeSpotsReq",
+        "ProtoOASubscribeSpotsRes",
+        "ProtoOAUnsubscribeSpotsReq",
+        "ProtoOAUnsubscribeSpotsRes",
+        "ProtoOASpotEvent",
         "ProtoOAErrorRes",
         "ProtoErrorRes",
         "ProtoHeartbeatEvent",
@@ -104,6 +109,8 @@ class FakeWorker:
         self.authenticated = []
         self.requests = []
         self.released = []
+        self.subscriptions = []
+        self.unsubscriptions = []
 
     def acquire(self, identity):
         self.acquired.append(identity)
@@ -124,6 +131,13 @@ class FakeWorker:
 
     def release(self, identity):
         self.released.append(identity)
+
+    def subscribe_spots(self, identity, symbol_ids, callback, timeout):
+        self.subscriptions.append((identity, symbol_ids, callback, timeout))
+        return "subscription-id"
+
+    def unsubscribe_spots(self, identity, symbol_ids, subscription_id, timeout):
+        self.unsubscriptions.append((identity, symbol_ids, subscription_id, timeout))
 
 
 class FakeLoopingCall:
@@ -151,6 +165,7 @@ class FakeClient:
         self.kwargs = kwargs
         self.connected_callback = None
         self.disconnected_callback = None
+        self.message_callback = None
         self.started = False
         self.stopped = False
 
@@ -159,6 +174,9 @@ class FakeClient:
 
     def setDisconnectedCallback(self, callback):
         self.disconnected_callback = callback
+
+    def setMessageReceivedCallback(self, callback):
+        self.message_callback = callback
 
     def startService(self):
         self.started = True
@@ -403,7 +421,53 @@ def test_symbol_operations_are_read_only_and_account_bound():
         "get_trendbars",
         "identity",
         "list_symbols",
+        "subscribe_spots",
     }
+
+
+def test_spot_subscription_is_account_bound_and_closeable():
+    worker = FakeWorker()
+    transport = CTraderReadonlyTransport(
+        _config(),
+        worker=worker,
+        bindings=worker.bindings,
+    )
+    received = []
+
+    subscription = transport.subscribe_spots((7, 8), received.append)
+    subscription.close()
+    subscription.close()
+
+    assert worker.subscriptions[0][0] == transport.identity
+    assert worker.subscriptions[0][1] == (7, 8)
+    assert worker.unsubscriptions == [(transport.identity, (7, 8), "subscription-id", 30.0)]
+
+
+def test_spot_events_are_isolated_by_account_and_symbol():
+    bindings = FakeBindings(client_class=FakeClient)
+    connection = _EnvironmentConnection("demo", "client", bindings)
+    connection._ensure_client()
+    received = []
+    identity = CTraderSessionIdentity("demo", 1001, "client")
+    connection._spot_subscribers["one"] = (identity, frozenset({7}), received.append)
+    spot_type = bindings.message("ProtoOASpotEvent")
+
+    connection._message_received(None, spot_type(ctidTraderAccountId=1001, symbolId=7))
+    connection._message_received(None, spot_type(ctidTraderAccountId=1002, symbolId=7))
+    connection._message_received(None, spot_type(ctidTraderAccountId=1001, symbolId=8))
+
+    assert [(item.ctidTraderAccountId, item.symbolId) for item in received] == [(1001, 7)]
+
+
+def test_no_trading_api_or_message_surface_exists():
+    worker = FakeWorker()
+    transport = CTraderReadonlyTransport(_config(), worker=worker, bindings=worker.bindings)
+    forbidden = ("order", "position", "execution", "trade")
+
+    assert not any(token in name.casefold() for name in dir(transport) for token in forbidden)
+    assert not any(
+        token in name.casefold() for name in worker.bindings.messages for token in forbidden
+    )
 
 
 def test_response_account_identity_mismatch_is_rejected():

@@ -13,6 +13,7 @@ from concurrent.futures import Future, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from math import isfinite
 from typing import Any, Protocol
+from uuid import uuid4
 
 from .config import CTraderConfig
 from .models import Timeframe
@@ -133,6 +134,11 @@ def load_sdk_bindings() -> SDKBindings:
         "ProtoOASymbolByIdRes",
         "ProtoOAGetTrendbarsReq",
         "ProtoOAGetTrendbarsRes",
+        "ProtoOASubscribeSpotsReq",
+        "ProtoOASubscribeSpotsRes",
+        "ProtoOAUnsubscribeSpotsReq",
+        "ProtoOAUnsubscribeSpotsRes",
+        "ProtoOASpotEvent",
         "ProtoOAErrorRes",
         "ProtoErrorRes",
         "ProtoHeartbeatEvent",
@@ -208,6 +214,22 @@ class CTraderWorkerProtocol(Protocol):
 
     def release(self, identity: CTraderSessionIdentity) -> None: ...
 
+    def subscribe_spots(
+        self,
+        identity: CTraderSessionIdentity,
+        symbol_ids: tuple[int, ...],
+        callback: Callable[[object], None],
+        timeout: float,
+    ) -> str: ...
+
+    def unsubscribe_spots(
+        self,
+        identity: CTraderSessionIdentity,
+        symbol_ids: tuple[int, ...],
+        subscription_id: str,
+        timeout: float,
+    ) -> None: ...
+
 
 def _field_present(value: object, field: str) -> bool:
     has_field = getattr(value, "HasField", None)
@@ -237,6 +259,9 @@ class _EnvironmentConnection:
         self.application_authenticated = False
         self._request_number = 0
         self._failure: CTraderConnectionError | None = None
+        self._spot_subscribers: dict[
+            str, tuple[CTraderSessionIdentity, frozenset[int], Callable[[object], None]]
+        ] = {}
 
     def _ensure_client(self) -> None:
         if self.closed:
@@ -257,6 +282,9 @@ class _EnvironmentConnection:
         )
         self.client.setConnectedCallback(self._connected)
         self.client.setDisconnectedCallback(self._disconnected)
+        set_message_callback = getattr(self.client, "setMessageReceivedCallback", None)
+        if callable(set_message_callback):
+            set_message_callback(self._message_received)
         self.client.startService()
 
     def _connected(self, client: object) -> None:
@@ -303,6 +331,20 @@ class _EnvironmentConnection:
     def _heartbeat(self) -> None:
         if self.connected and self.protocol is not None:
             self.protocol.heartbeat()
+
+    def _message_received(self, _client: object, message: object) -> None:
+        if hasattr(message, "payloadType") and hasattr(message, "payload"):
+            message = self.bindings.protobuf.extract(message)
+        if not isinstance(message, self.bindings.message("ProtoOASpotEvent")):
+            return
+        account_id = int(getattr(message, "ctidTraderAccountId", 0))
+        symbol_id = int(getattr(message, "symbolId", 0))
+        for identity, symbol_ids, callback in tuple(self._spot_subscribers.values()):
+            if identity.account_id == account_id and symbol_id in symbol_ids:
+                try:
+                    callback(message)
+                except Exception:
+                    continue
 
     def _next_client_message_id(self, account_id: int, operation: str) -> str:
         self._request_number += 1
@@ -481,8 +523,63 @@ class _EnvironmentConnection:
             timeout=timeout,
         )
 
+    def subscribe_spots(
+        self,
+        identity: CTraderSessionIdentity,
+        symbol_ids: tuple[int, ...],
+        callback: Callable[[object], None],
+        timeout: float,
+    ) -> Any:
+        subscription_id = uuid4().hex
+        request = self.bindings.message("ProtoOASubscribeSpotsReq")(
+            ctidTraderAccountId=identity.account_id,
+            symbolId=list(symbol_ids),
+            subscribeToSpotTimestamp=True,
+        )
+        deferred = self.send(
+            identity,
+            request,
+            operation="subscribe_spots",
+            expected_name="ProtoOASubscribeSpotsRes",
+            timeout=timeout,
+        )
+
+        def registered(response: object) -> str:
+            self._spot_subscribers[subscription_id] = (identity, frozenset(symbol_ids), callback)
+            return subscription_id
+
+        deferred.addCallback(registered)
+        return deferred
+
+    def unsubscribe_spots(
+        self,
+        identity: CTraderSessionIdentity,
+        symbol_ids: tuple[int, ...],
+        subscription_id: str,
+        timeout: float,
+    ) -> Any:
+        request = self.bindings.message("ProtoOAUnsubscribeSpotsReq")(
+            ctidTraderAccountId=identity.account_id,
+            symbolId=list(symbol_ids),
+        )
+        deferred = self.send(
+            identity,
+            request,
+            operation="unsubscribe_spots",
+            expected_name="ProtoOAUnsubscribeSpotsRes",
+            timeout=timeout,
+        )
+
+        def removed(response: object) -> None:
+            self._spot_subscribers.pop(subscription_id, None)
+            return None
+
+        deferred.addCallback(removed)
+        return deferred
+
     def close(self) -> None:
         self.closed = True
+        self._spot_subscribers.clear()
         self._stop_heartbeat()
         self._stop_client()
 
@@ -650,6 +747,8 @@ class CTraderReactorWorker:
                 "symbols_list": "ProtoOASymbolsListRes",
                 "symbol_by_id": "ProtoOASymbolByIdRes",
                 "trendbars": "ProtoOAGetTrendbarsRes",
+                "subscribe_spots": "ProtoOASubscribeSpotsRes",
+                "unsubscribe_spots": "ProtoOAUnsubscribeSpotsRes",
             }[operation]
             return connection.send(
                 identity,
@@ -660,6 +759,40 @@ class CTraderReactorWorker:
             )
 
         return self._submit(callback, timeout=timeout, operation=operation)
+
+    def subscribe_spots(
+        self,
+        identity: CTraderSessionIdentity,
+        symbol_ids: tuple[int, ...],
+        callback: Callable[[object], None],
+        timeout: float,
+    ) -> str:
+        self._rate_limit(identity.environment, historical=False)
+        return str(
+            self._submit(
+                lambda: self._connection(identity).subscribe_spots(
+                    identity, symbol_ids, callback, timeout
+                ),
+                timeout=timeout,
+                operation="subscribe_spots",
+            )
+        )
+
+    def unsubscribe_spots(
+        self,
+        identity: CTraderSessionIdentity,
+        symbol_ids: tuple[int, ...],
+        subscription_id: str,
+        timeout: float,
+    ) -> None:
+        self._rate_limit(identity.environment, historical=False)
+        self._submit(
+            lambda: self._connection(identity).unsubscribe_spots(
+                identity, symbol_ids, subscription_id, timeout
+            ),
+            timeout=timeout,
+            operation="unsubscribe_spots",
+        )
 
     def _validated_identity(self, config: CTraderConfig) -> tuple[str, str, str, int, str]:
         try:
@@ -840,6 +973,34 @@ class CTraderReadonlyTransport:
         )
         return self._request("trendbars", request, historical=True)
 
+    def subscribe_spots(
+        self,
+        symbol_ids: tuple[int, ...],
+        callback: Callable[[object], None],
+    ) -> CTraderSpotSubscription:
+        self._ensure_authenticated()
+        if not callable(callback):
+            raise TypeError("cTrader spot subscription callback must be callable")
+        if not symbol_ids or any(
+            isinstance(item, bool) or not isinstance(item, int) or item <= 0 for item in symbol_ids
+        ):
+            raise ValueError("cTrader spot subscription requires positive symbol IDs")
+        if len(set(symbol_ids)) != len(symbol_ids):
+            raise ValueError("cTrader spot subscription symbol IDs must be unique")
+        subscription_id = self._worker.subscribe_spots(
+            self._identity,
+            symbol_ids,
+            callback,
+            self._request_timeout,
+        )
+        return CTraderSpotSubscription(
+            self._worker,
+            self._identity,
+            symbol_ids,
+            subscription_id,
+            self._request_timeout,
+        )
+
     def close(self) -> None:
         if not self._closed:
             self._closed = True
@@ -847,6 +1008,41 @@ class CTraderReadonlyTransport:
 
     def __enter__(self) -> CTraderReadonlyTransport:
         self._ensure_open()
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.close()
+
+
+class CTraderSpotSubscription:
+    """Closeable handle for one account-bound read-only spot subscription."""
+
+    def __init__(
+        self,
+        worker: CTraderWorkerProtocol,
+        identity: CTraderSessionIdentity,
+        symbol_ids: tuple[int, ...],
+        subscription_id: str,
+        timeout: float,
+    ) -> None:
+        self._worker = worker
+        self._identity = identity
+        self._symbol_ids = symbol_ids
+        self._subscription_id = subscription_id
+        self._timeout = timeout
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._worker.unsubscribe_spots(
+                self._identity,
+                self._symbol_ids,
+                self._subscription_id,
+                self._timeout,
+            )
+
+    def __enter__(self) -> CTraderSpotSubscription:
         return self
 
     def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
@@ -863,6 +1059,7 @@ __all__ = [
     "CTraderReactorWorker",
     "CTraderRequestTimeout",
     "CTraderSessionIdentity",
+    "CTraderSpotSubscription",
     "CTraderTransportClosed",
     "CTraderTransportError",
     "SDKBindings",
