@@ -18,9 +18,33 @@ from .ohlcv import (
 )
 from .symbols import SymbolDirectory, SymbolMetadataProvider, SymbolTransport
 from .timeframes import DEFAULT_TIMEFRAME_MAPPING, map_timeframe
+from .transport import (
+    CTraderAuthenticationError,
+    CTraderConfigurationError,
+    CTraderConnectionError,
+    CTraderProtocolError,
+    CTraderRateLimitError,
+    CTraderReactorWorker,
+    CTraderReadonlyTransport,
+    CTraderRequestTimeout,
+    CTraderSessionIdentity,
+    CTraderTransportClosed,
+    CTraderTransportError,
+)
 
 __all__ = [
     "CTraderConfig",
+    "CTraderAuthenticationError",
+    "CTraderConfigurationError",
+    "CTraderConnectionError",
+    "CTraderProtocolError",
+    "CTraderRateLimitError",
+    "CTraderReadonlyTransport",
+    "CTraderReactorWorker",
+    "CTraderRequestTimeout",
+    "CTraderSessionIdentity",
+    "CTraderTransportClosed",
+    "CTraderTransportError",
     "Candle",
     "CandleKey",
     "CandleSeries",
